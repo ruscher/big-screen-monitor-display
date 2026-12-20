@@ -18,6 +18,7 @@ import argparse
 import json
 import os
 import signal
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -64,9 +65,26 @@ def verdict(samples, max_mb_per_hour, max_fd_growth, max_thread_growth, warm_up=
                 "rss_end_mb": round(samples[-1][1], 1), "problems": [], "ok": True, "inconclusive": True,
                 "note": f"shorter than the warm-up ({warm_up / 60:.0f} min, one cycle of themes) plus a "
                         "measured part: nothing judged"}
-    rss_slope = slope_per_hour([(t, r) for t, r, _f, _th in half])
-    fd_growth = half[-1][2] - half[0][2] if half else 0
-    thread_growth = half[-1][3] - half[0][3] if half else 0
+    # Themes differ in memory, descriptors and threads, and the judged window
+    # starts and ends on different themes: comparing single endpoint samples
+    # (or a plain regression over the theme cycle) reads the theme change as
+    # growth. Compare medians over one full theme cycle at each end instead,
+    # so both sides contain every theme. Without a cycle length, fall back to
+    # the regression and endpoint growth.
+    cycle = warm_up
+    baseline = [s for s in half if s[0] < start_at + cycle] if cycle else []
+    final = [s for s in half if s[0] > samples[-1][0] - cycle] if cycle else []
+    if baseline and final and final[0][0] > baseline[0][0]:
+        def median(rows, index):
+            return statistics.median(row[index] for row in rows)
+        hours = ((final[0][0] + final[-1][0]) / 2 - (baseline[0][0] + baseline[-1][0]) / 2) / 3600
+        rss_slope = (median(final, 1) - median(baseline, 1)) / hours if hours > 0 else 0.0
+        fd_growth = round(median(final, 2) - median(baseline, 2))
+        thread_growth = round(median(final, 3) - median(baseline, 3))
+    else:
+        rss_slope = slope_per_hour([(t, r) for t, r, _f, _th in half])
+        fd_growth = half[-1][2] - half[0][2] if half else 0
+        thread_growth = half[-1][3] - half[0][3] if half else 0
     problems = []
     if rss_slope > max_mb_per_hour:
         problems.append(f"memory grows {rss_slope:.1f} MB/h (limit {max_mb_per_hour})")
