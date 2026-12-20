@@ -50,3 +50,26 @@ def test_after_the_warm_up_the_plateau_is_judged():
     rss = warm + [170.0] * 85                               # then flat for 85 min
     report = soak.verdict(series(rss), 5.0, 3, 2, warm_up=35 * 60)
     assert report["ok"] and not report["inconclusive"] and report["judged_from_s"] >= 35 * 60
+
+
+def test_theme_cycle_is_not_growth():
+    """Each theme has its own footprint: the judged window starts and ends on
+    different themes, so endpoints and a plain regression read the cycle as a
+    leak. Medians over a full cycle at each end must not."""
+    # 7 themes, 5 min each, sampled every 15 s for 2 h; footprint varies by theme
+    rss_by_theme = [170, 175, 185, 172, 178, 190, 195]
+    samples = []
+    for i in range(480):
+        theme = (i * 15 // 300) % 7
+        samples.append((i * 15, float(rss_by_theme[theme]), 10 + theme, 11 + theme))
+    report = soak.verdict(samples, 5.0, 3, 2, warm_up=7 * 300)
+    assert report["ok"] and not report["problems"], report
+
+
+def test_growth_across_cycles_still_fails():
+    """A real leak lifts every cycle: +10 MB/h on top of the theme cycle."""
+    samples = []
+    for i in range(480):
+        samples.append((i * 15, 170.0 + i * 15 / 360, 10, 11))
+    report = soak.verdict(samples, 5.0, 3, 2, warm_up=7 * 300)
+    assert not report["ok"] and any("memory grows" in p for p in report["problems"]), report
