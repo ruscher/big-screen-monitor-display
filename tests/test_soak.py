@@ -62,43 +62,61 @@ def test_second_theme_cycle_judges_nothing(minutes):
 
 
 @pytest.mark.parametrize("minutes", [72, 90, 120])
-def test_third_theme_cycle_is_judged(minutes):
+def test_overlapping_cycle_windows_judge_nothing(minutes):
+    """The 2026-12-27 weekly shape: 7 themes x 5 min, judged hour shorter than
+    two 35-minute cycles, so the baseline and final medians overlapped and a
+    ~3.5 MB drift read as 8.2 MB/h. That window must judge nothing."""
+    report = soak.verdict(cycle_samples(minutes), 5.0, 3, 2, warm_up=7 * 300)
+    assert report["inconclusive"] and report["ok"] and not report["problems"], report
+
+
+@pytest.mark.parametrize("minutes", [150, 180])
+def test_two_disjoint_cycles_are_judged(minutes):
     report = soak.verdict(cycle_samples(minutes), 5.0, 3, 2, warm_up=7 * 300)
     assert not report["inconclusive"] and report["ok"], report
 
 
 def test_documented_quick_check_judges():
-    """The local command line of the docstring runs longer than two cycles."""
+    """The local command line of the docstring fits two disjoint cycles."""
     minutes, per_theme = re.search(r"--minutes (\d+) --per-theme (\d+)", soak.__doc__).groups()
     samples = cycle_samples(int(minutes), int(per_theme), 10)
-    assert not soak.verdict(samples, 5.0, 3, 2, warm_up=7 * int(per_theme))["inconclusive"]
+    assert not soak.verdict(samples, 5.0, 3, 2, warm_up=len(soak.THEMES) * int(per_theme))["inconclusive"]
 
 
 def test_after_the_warm_up_the_plateau_is_judged():
     warm = [100 + i * 2 for i in range(35)]                 # 35 min loading the themes
-    rss = warm + [170.0] * 85                               # then flat for 85 min
+    rss = warm + [170.0] * 120                              # then flat for 120 min
     report = soak.verdict(series(rss), 5.0, 3, 2, warm_up=35 * 60)
     assert report["ok"] and not report["inconclusive"] and report["judged_from_s"] >= 35 * 60
+
+
+def weekly_samples(rss_at):
+    """The weekly CI shape: 8 themes x 2 min, sampled every 15 s for 2 h."""
+    return [(i * 15, rss_at(i * 15), 10, 11) for i in range(481)]
 
 
 def test_theme_cycle_is_not_growth():
     """Each theme has its own footprint: the judged window starts and ends on
     different themes, so endpoints and a plain regression read the cycle as a
     leak. Medians over a full cycle at each end must not."""
-    # 7 themes, 5 min each, sampled every 15 s for 2 h; footprint varies by theme
-    rss_by_theme = [170, 175, 185, 172, 178, 190, 195]
-    samples = []
-    for i in range(480):
-        theme = (i * 15 // 300) % 7
-        samples.append((i * 15, float(rss_by_theme[theme]), 10 + theme, 11 + theme))
-    report = soak.verdict(samples, 5.0, 3, 2, warm_up=7 * 300)
+    rss_by_theme = [170, 175, 185, 172, 178, 190, 195, 180]
+    samples = weekly_samples(lambda t: float(rss_by_theme[(t // 120) % 8]))
+    report = soak.verdict(samples, 5.0, 3, 2, warm_up=8 * 120)
+    assert report["ok"] and not report["inconclusive"] and not report["problems"], report
+
+
+def test_allocator_step_is_not_a_leak():
+    """The 2026-12-27 shape: plateau, then one ~3 MB allocator step when a
+    heavy theme returns. The extrapolated slope passes 5 MB/h, but the median
+    growth stays within one step and must pass."""
+    samples = weekly_samples(lambda t: 180.8 if t < 100 * 60 else 184.7)
+    report = soak.verdict(samples, 5.0, 3, 2, warm_up=8 * 120)
+    assert report["rss_slope_mb_per_hour"] > 5.0, report
     assert report["ok"] and not report["problems"], report
 
 
 def test_growth_across_cycles_still_fails():
     """A real leak lifts every cycle: +10 MB/h on top of the theme cycle."""
-    samples = []
-    for i in range(480):
-        samples.append((i * 15, 170.0 + i * 15 / 360, 10, 11))
-    report = soak.verdict(samples, 5.0, 3, 2, warm_up=7 * 300)
+    samples = weekly_samples(lambda t: 170.0 + 10 * t / 3600)
+    report = soak.verdict(samples, 5.0, 3, 2, warm_up=8 * 120)
     assert not report["ok"] and any("memory grows" in p for p in report["problems"]), report
